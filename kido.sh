@@ -12,7 +12,7 @@ exec python3 -I -B /dev/fd/3 "$0" "$@" 4<<'KIDO_APP' 3<<'KIDO_ENGINE'
 {}
 KIDO_APP
 # Kido engine API 1
-VERSION = "0.1.0-dev.4"
+VERSION = "0.1.0-dev.5"
 
 import argparse
 import contextlib
@@ -646,10 +646,8 @@ class App:
                         result = last_fetch(git, branch)
                         if result:
                             matches, when = result
-                            if matches:
-                                self.update_note = f"{self.build_state} (checked {when})"
-                            else:
-                                self.update_note = f"Newer source found (checked {when})"
+                            note = self.build_state if matches else "Newer source found"
+                            self.update_note = f"<{note} (checked {when})>"
         except (OSError, subprocess.TimeoutExpired):
             self.source_issue = f"Cannot check Git status at {SRC}. Refresh to try again."
 
@@ -1393,7 +1391,7 @@ def menu_options(app):
     titles = {"1": "Install" if fresh else "Move installation", "2": "Uninstall", "3": "Update",
               "7": "Service management", "8": "Data management", "9": "Diagnostics and repair"}
     if app.update_note:
-        titles["3"] += "  " + app.update_note
+        titles["3"] += " " + app.update_note
     if set(sections["7"]) == {"h"}:
         titles["7"] = "Host helper"
     for key in "123456789":
