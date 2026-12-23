@@ -12,7 +12,7 @@ exec python3 -I -B /dev/fd/3 "$0" "$@" 4<<'KIDO_APP' 3<<'KIDO_ENGINE'
 {}
 KIDO_APP
 # Kido engine API 1
-VERSION = "0.1.0-dev.3"
+VERSION = "0.1.0-dev.4"
 
 import argparse
 import contextlib
@@ -454,6 +454,43 @@ def capture(cmd, timeout=6):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def last_fetch(git, branch):
+    """Read the last fetch of this upstream. Never contact a remote from the menu."""
+    try:
+        head, upstream, path = capture([*git, "rev-parse", "HEAD", "@{u}",
+                                        "--git-path", "FETCH_HEAD"]).splitlines()
+        record = SRC / path
+        if record.is_symlink() or not record.is_file():
+            return None
+        with record.open("rb") as stream:
+            entry = stream.readline(8192).decode().rstrip("\n")
+            checked = os.fstat(stream.fileno()).st_mtime
+        # Git can fetch other refs, or another remote with the same commit.
+        # Only use the merge candidate for the configured tracking branch.
+        commit, flag, description = entry.split("\t", 2)
+        if flag or commit != upstream or checked > time.time() + 60:
+            return None
+        remote, ref = capture([*git, "for-each-ref", "refs/heads/" + branch,
+                               "--format=%(upstream:remotename)%09%(upstream:remoteref)"]).split("\t")
+        if not ref.startswith("refs/heads/") or remote in ("", "."):
+            return None
+        url = capture([*git, "remote", "get-url", remote]).rstrip("/").removesuffix(".git")
+        # FETCH_HEAD can omit the user name. Never display a remote URL.
+        anonymous = re.sub(r"^([a-zA-Z]+://)?[^/@]+@", r"\1", url)
+        prefix = f"branch '{ref.removeprefix('refs/heads/')}' of "
+        if not url or description not in (prefix + url, prefix + anonymous):
+            return None
+        if head != upstream:
+            relation = subprocess.run([*git, "merge-base", "--is-ancestor", head, upstream],
+                                      env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+                                      capture_output=True, timeout=3)
+            if relation.returncode:
+                return None  # Local commits or unrelated histories.
+        return head == upstream, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(checked))
+    except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
+        return None
+
+
 def find_process(marker):
     for folder in Path("/proc").glob("[0-9]*"):
         try:
@@ -531,6 +568,8 @@ class App:
         self.service_issue = ""
         self.upstream = ""
         self.source_issue = ""
+        self.update_note = ""
+        self.build_state = "Source up to date"
         self.missing = [cmd for cmd in settings.get("packages", {}) if not shutil.which(cmd)]
         self.timeout = settings.get("timeout", 15)
         self.is_native = bool(settings.get("native"))
@@ -582,7 +621,7 @@ class App:
         except (OSError, subprocess.TimeoutExpired):
             return False
 
-    def inspect_source(self):
+    def inspect_source(self, include_check=False):
         # Use only local Git metadata. Do not fetch or refresh the index on startup.
         if not (SRC / ".git").exists() or not shutil.which("git"):
             self.source_issue = "Source updates need Git and a clone with a tracking branch."
@@ -603,6 +642,14 @@ class App:
                     self.source_issue = f"Check local changes at {SRC} before updating the source."
                 else:
                     self.upstream = upstream
+                    if include_check:
+                        result = last_fetch(git, branch)
+                        if result:
+                            matches, when = result
+                            if matches:
+                                self.update_note = f"{self.build_state} (checked {when})"
+                            else:
+                                self.update_note = f"Newer source found (checked {when})"
         except (OSError, subprocess.TimeoutExpired):
             self.source_issue = f"Cannot check Git status at {SRC}. Refresh to try again."
 
@@ -725,11 +772,9 @@ class App:
             if linger != "yes":
                 self.boot = "Login only" if linger == "no" else "Unknown"
 
-    def show(self):
+    def show(self, menu=False):
         # Do not probe Git or the service manager on every readiness poll.
         self.service_available = self.service or self.can_register()
-        if self.is_native and not (self.reason or self.recovery):
-            self.inspect_source()
         print(f"\n  {self.name}\n")
         distro = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux") if Path("/etc/os-release").exists() else "Linux"
         rows = [
@@ -746,6 +791,10 @@ class App:
             rows[2:3] = [("Source version", source), ("Installed version", built)]
             if pending:
                 rows.insert(4, ("Prepared version", pending))
+        if self.is_native and not (self.reason or self.recovery):
+            self.inspect_source(include_check=True)
+            if self.update_note and not menu:
+                rows.insert(3, ("Update", self.update_note))
         if self.url and self.running and not self.reason:
             rows.append(("Access", self.url))
         for label, value in rows:
@@ -772,19 +821,25 @@ class App:
         built, stamp, version = describe(self.build_dir, self.version)
         pending, advice = "", ""
         if self.prepared_dir:
-            pending, ready, _ = describe(self.prepared_dir)
-            if current and ready == current:
+            pending, ready, queued_version = describe(self.prepared_dir)
+            if current and ready == current and queued_version == source:
+                self.build_state = "Restart needed" if self.running else "Update ready to start"
                 return label, built, pending, ("The update is ready. Select 6 to restart." if self.running
                                                 else "The update is ready. Select 4 to start it.")
-        if source != "Unknown" and (source != version or current != stamp or not stamp):
+        if source != "Unknown" and (source != version or current != stamp or not stamp or pending):
+            self.build_state = "Rebuild needed"
             why = "Source and installed program differ." if stamp or version not in (source, "Unknown") else "This older build has no source ID."
             advice = why + (" Select 3 then 4 to rebuild from local source." if "rebuild" in self.hooks else "")
-        elif self.pid and Path(f"/proc/{self.pid}/exe").exists():
-            try:
-                if not self.binary.samefile(f"/proc/{self.pid}/exe"):
-                    advice = "An older program is running. Select 6 to restart."
-            except OSError:
-                pass
+        elif source != "Unknown" and current:
+            self.build_state = "Up to date"
+            if self.running:
+                try:
+                    if not self.binary.samefile(f"/proc/{self.pid or self.service_pid}/exe"):
+                        self.build_state = "Restart needed"
+                        advice = "An older program is running. Select 6 to restart."
+                except OSError:
+                    # A system service can run as a different user.
+                    self.build_state = "Installed version up to date"
         return label, built, pending, advice
 
     def hook(self, action):
@@ -1337,6 +1392,8 @@ def menu_options(app):
     items = {}
     titles = {"1": "Install" if fresh else "Move installation", "2": "Uninstall", "3": "Update",
               "7": "Service management", "8": "Data management", "9": "Diagnostics and repair"}
+    if app.update_note:
+        titles["3"] += "  " + app.update_note
     if set(sections["7"]) == {"h"}:
         titles["7"] = "Host helper"
     for key in "123456789":
@@ -1357,7 +1414,7 @@ def menu_options(app):
 def select_action(items):
     for key, (label, _) in items.items():
         if key.isdigit():
-            print(f"  [{key}] {label}")
+            print(f"  [{key}] {clean(label)}")
     footer = [f"[{key.upper()}] {label}" for key, (label, _) in items.items() if key.isalpha()]
     print("\n  " + "   ".join(footer + ["[Q] Quit"]))
     key = ask("Select an option. Press Enter to quit without changes.").lower()
@@ -1368,7 +1425,7 @@ def select_action(items):
         return "refresh"
     title, action = items[key]
     if isinstance(action, dict):
-        print(f"\n  {title}\n")
+        print(f"\n  {clean(title)}\n")
         for number, (label, _) in action.items():
             print(f"  [{number.upper()}] {label}")
         print("\n  [B] Back   [Q] Quit")
@@ -1417,7 +1474,7 @@ def manager(settings):
     while True:
         try:
             app = App(settings)
-            app.show()
+            app.show(menu=True)
             print()
             action = select_action(menu_options(app))
             launcher = fingerprint(SCRIPT)
