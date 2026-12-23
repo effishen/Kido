@@ -22,6 +22,16 @@ Run the script in your app's checkout as your regular user. For example, run `./
 
 Quit leaves the app running. A change that would delete verified app data requires the full confirmation phrase. Read the paths first. Kido keeps source files and shared system packages.
 
+## Compare the source and the installed program
+
+KamiruCho and KodoKuru keep their installed programs under `releases/` in their respective data folders. Replacing the checkout leaves the installed program available. If the launcher offers **8** then **3**, review the source and destination before you confirm the move.
+
+The menu compares **Source version** with **Installed version**. The short ID beside each version identifies the Rust and web files used for that build. Two builds can have the same version number and different IDs. A new clone of the same files keeps the same ID. Older installations can have no ID.
+
+Choose **3** then **6** to rebuild from the current checkout. Review the plan before you confirm. A running app restarts. A stopped app stays stopped. Use **3** then **2** if you also want to fetch an application update and restart.
+
+The source ID is a local change detector. It excludes build outputs, checkout paths, timestamps and Git history. Use a trusted checkout and protect the whole data folder, which includes executables and private keys.
+
 ## Create a launcher
 
 You need Linux, Bash and Python 3.10 or later. There are no pip dependencies. Use a current Python security release with the tar extraction filters for backups.
