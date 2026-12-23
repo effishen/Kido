@@ -12,10 +12,10 @@ Run the script in your app's checkout as your regular user. For example, run `./
 | --- | --- |
 | 1 | Install, start manually or set up a service |
 | 2 | Uninstall and keep data by default |
-| 3 | Check or apply updates |
+| 3 | Update the source or the installed app |
 | 4 / 5 / 6 | Start / stop / restart |
 | 7 | Register or remove a service and manage start at boot |
-| 8 | Back up or restore data with the app stopped |
+| 8 | Back up or restore data with the app stopped, or move an existing installation |
 | 9 | Check the installation and find repair options |
 | L / R | View logs / refresh the status |
 | B / Q | Go back / quit the launcher |
@@ -28,7 +28,19 @@ KamiruCho and KodoKuru keep their installed programs under `releases/` in their 
 
 The menu compares **Source version** with **Installed version**. The short ID beside each version identifies the Rust and web files used for that build. Two builds can have the same version number and different IDs. A new clone of the same files keeps the same ID. Older installations can have no ID.
 
-Choose **3** then **6** to rebuild from the current checkout. Review the plan before you confirm. A running app restarts. A stopped app stays stopped. Use **3** then **2** if you also want to fetch an application update and restart.
+## Update the application
+
+In KamiruCho and KodoKuru, the menu shows only available actions. The numbers stay the same. Choose **3** for updates.
+
+| Key | Action |
+| --- | --- |
+| 1 | Update source code, including the launcher. Skip the build and leave the app alone. |
+| 2 | Update the source and build the app. Start or restart it later to load the new version. |
+| 3 | Update the source, build the app and restart it. This option needs a running app. |
+| 4 | Rebuild from local source. A running app restarts after a successful build. A stopped app stays stopped. |
+| 5 | Roll back and restart when a previous service build is available. |
+
+On a fresh clone, **3** then **1** updates the source only. Choose **1** on the main menu to install. If the source and installed versions differ after a pull, use **3** then **4**. The developer commands for updating Kido separately stay available outside the app menu. A local build skips the Git pull. It can still need tools and dependencies.
 
 The source ID is a local change detector. It excludes build outputs, checkout paths, timestamps and Git history. Use a trusted checkout and protect the whole data folder, which includes executables and private keys.
 
