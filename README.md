@@ -1,0 +1,86 @@
+# Kido
+
+Run one script to manage a Linux app. See what is installed, what is running, and which actions are available before you change anything.
+
+An app that uses Kido ships one executable shell script. The script contains the app settings and the launcher. The menu works offline. It does not start the app, install packages, fetch updates or create folders when you open it.
+
+## Use an existing launcher
+
+Run the script in your app's checkout as your regular user. For example, run `./kodokuru.sh`. Enter a number and press Enter. Review the plan before you confirm. An empty answer cancels a change.
+
+| Key | Action |
+| --- | --- |
+| 1 | Install, start manually or set up a service |
+| 2 | Uninstall and keep data by default |
+| 3 | Check or apply updates |
+| 4 / 5 / 6 | Start / stop / restart |
+| 7 | Register or remove a service and manage start at boot |
+| 8 | Back up or restore data with the app stopped |
+| 9 | Check the installation and find repair options |
+| L / R | View logs / refresh the status |
+| B / Q | Go back / quit the launcher |
+
+Quit leaves the app running. A change that would delete verified app data requires the full confirmation phrase. Read the paths first. Kido keeps source files and shared system packages.
+
+## Create a launcher
+
+You need Linux, Bash and Python 3.10 or later. There are no pip dependencies. Use a current Python security release with the tar extraction filters for backups.
+
+```bash
+git clone https://github.com/effishen/Kido.git
+cd Kido
+./kido.sh
+```
+
+Select **1** to generate a file in your current directory. Or run this command from an app checkout that already contains the executable `bin/notebook`.
+
+```bash
+~/Kido/kido.sh init Notebook --entry bin/notebook
+./notebook.sh kido-status
+./notebook.sh
+```
+
+The generator refuses to overwrite an existing file. Edit the JSON block above the line `KIDO_APP`. Keep the executable in the foreground. Kido starts a separate session for a manual run. A daemon that forks itself needs a native adapter.
+
+| Field | Use |
+| --- | --- |
+| `name`, `id`, `version` | Display name, lowercase service ID and application version label |
+| `entry` | Executable relative to the launcher |
+| `arguments` | Arguments for the program, one string per item |
+| `build` | List of argument arrays to run in the checkout on Install or Repair |
+| `packages` | Map each required command to its Debian package. Kido offers to install missing packages through APT |
+| `data` | Optional absolute data path. The default is `~/<Name>Data`. The app receives it in `KIDO_DATA` |
+| `install` | Optional absolute destination for a single executable. Leave it out to run from the checkout |
+| `url`, `check`, `timeout` | Access URL, optional readiness command array and timeout in seconds |
+| `service_args` | Optional argument list for a foreground service |
+| `update_key` | Optional pinned ML-DSA-65 public key, encoded as base64 DER |
+
+A generated launcher uses the checkout in place unless you specify a separate executable. Kido will not delete an original program in the checkout. In-place apps can remove their service from menu 7. The application owns its data layout. Only adapters that can check the data folder and identify its owner offer data deletion. A generic manual run discards console output. Use a service to keep output in the system journal.
+
+## Restore on another machine
+
+1. Stop the app. Use **8** to create a private archive outside the data folder, or copy the complete data folder. Keep any external storage separate. Protect the archive like the original data. It is not encrypted.
+2. Clone the app on the new host. Put the data folder in its original location or restore the archive with **8** before the first start. Restore requires an unused destination.
+3. Run the launcher. Select **1** to build missing files. If you see a saved service preference, select **7** then **5** to review and register it on this machine.
+
+Kido reads its version from the script. It keeps no version database. An integrated app can store the app ID and start-at-boot setting in its existing data folder. The launcher builds a local unit from trusted application code. It does not import startup commands from a backup. A systemd user service may need lingering to run before login. Enabling it affects the whole user account. Removing one service leaves that account setting alone.
+
+## Maintain a launcher
+
+Use `kido-version` and `kido-status` for read-only checks. Generated launchers also accept `install`, `install-start`, `start`, `stop`, `restart`, `service-install`, `service-remove`, `backup FILE`, `restore FILE`, `doctor`, `logs` and `uninstall`. Use `--yes` for automation after review. Apps with their own CLI retain their native commands and options.
+
+```bash
+./notebook.sh launcher-check
+./notebook.sh launcher-update
+./notebook.sh launcher-update --from /path/to/kido.sh --sha256 "$TRUSTED_SHA256"
+```
+
+The development channel checks the main branch of `effishen/Kido` over HTTPS. It requires an owner commit that GitHub reports as verified and committed by GitHub's web flow. It fetches the exact Git object and checks the version and script structure. This channel relies on GitHub and control of that repository. For a separate trust anchor, configure `update_key`. This switches network updates to versioned releases with `kido.sh` and `kido.sh.sig` and requires OpenSSL with ML-DSA-65 support. A trusted SHA-256 can pin a local file or a `--release` asset. A configured public key always requires a valid signature.
+
+Kido replaces only a newer compatible engine. It preserves the app's JSON, native CLI and inspection code. Use `launcher-update --check` to verify without writing. Direct replacement changes a tracked file in a Git checkout. For an enrolled project, prefer the app's normal update path so the checkout stays clean.
+
+Each enrolled repository can check for changes on a schedule, run its own build and tests, and publish only the exact launcher it checked. Increase the Kido version when changing the shared engine. The repository workflow does not update a running server. A failed check leaves the previous launcher in place.
+
+## Licence
+
+[GNU General Public License, version 3](LICENSE).
