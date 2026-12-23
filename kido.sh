@@ -12,7 +12,7 @@ exec python3 -I -B /dev/fd/3 "$0" "$@" 4<<'KIDO_APP' 3<<'KIDO_ENGINE'
 {}
 KIDO_APP
 # Kido engine API 1
-VERSION = "0.1.0-dev.2"
+VERSION = "0.1.0-dev.3"
 
 import argparse
 import contextlib
@@ -527,6 +527,10 @@ class App:
         self.stale_path = None
         self.build_dir = None
         self.prepared_dir = None
+        self.required_upstream = None
+        self.service_issue = ""
+        self.upstream = ""
+        self.source_issue = ""
         self.missing = [cmd for cmd in settings.get("packages", {}) if not shutil.which(cmd)]
         self.timeout = settings.get("timeout", 15)
         self.is_native = bool(settings.get("native"))
@@ -546,7 +550,12 @@ class App:
                 self.reason = str(exc)
         self.service = os.path.lexists(self.unit_file)
         self.installed = check_binary(self.binary)
-        self.load_unit()
+        if self.service and not shutil.which("systemctl"):
+            self.reason = f"Cannot check {self.unit_file}. Install systemctl first."
+        else:
+            self.load_unit()
+        if os.getuid() == 0 and not self.reason:
+            self.reason = "Run this launcher as the regular application user."
         if self.pid:
             stamp = proc_state(self.pid)
             if stamp is not None:
@@ -556,14 +565,52 @@ class App:
         if self.active and self.pid and self.pid != self.service_pid:
             self.reason = "Two different processes were detected. Check the service and manual instance."
         self.running = bool(self.pid or self.active)
-        self.can_move = "move-data" in self.hooks and not (self.reason or self.recovery)
         if self.service and not self.installed and not self.recovery:
-            self.recovery = f"Missing executable {self.binary}. Select 9 then 2 to rebuild."
+            self.recovery = f"Missing executable {self.binary}."
+        self.can_move = "move-data" in self.hooks and not (self.reason or self.recovery)
         self.targets = [p for p in self.binaries if os.path.lexists(p)] + self.transient_targets
         self.identity = (self.saved_boot, self.pid, self.instance, self.service_pid, self.invocation, self.active,
                          self.service, self.boot, fingerprint(self.unit_file), self.data,
                          self.data.resolve(), self.binary, fingerprint(self.binary),
                          [(p, fingerprint(p)) for p in self.targets], self.reason, self.recovery)
+
+    def can_register(self):
+        if self.reason or self.recovery or self.service_issue or not shutil.which("systemctl"):
+            return False
+        try:
+            return bool(capture([*self.ctl, "show", "--property=Version", "--value"], timeout=3))
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def inspect_source(self):
+        # Use only local Git metadata. Do not fetch or refresh the index on startup.
+        if not (SRC / ".git").exists() or not shutil.which("git"):
+            self.source_issue = "Source updates need Git and a clone with a tracking branch."
+            return
+        git = ["git", "--no-optional-locks", "-C", str(SRC)]
+        try:
+            branch = capture([*git, "branch", "--show-current"])
+            upstream = capture([*git, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            if not upstream or not branch:
+                self.source_issue = "Source updates need a local branch with an upstream."
+            elif self.required_upstream and self.required_upstream != (branch, upstream):
+                self.source_issue = "Use main tracking origin/main for source updates."
+            else:
+                status = subprocess.run([*git, "status", "--porcelain",
+                                         "--untracked-files=normal" if self.system else "--untracked-files=no"],
+                                        capture_output=True, timeout=6)
+                if status.returncode or status.stdout:
+                    self.source_issue = f"Check local changes at {SRC} before updating the source."
+                else:
+                    self.upstream = upstream
+        except (OSError, subprocess.TimeoutExpired):
+            self.source_issue = f"Cannot check Git status at {SRC}. Refresh to try again."
+
+    def verify_source_choice(self):
+        selected = self.upstream
+        self.upstream = ""
+        self.inspect_source()
+        require(self.upstream == selected, self.source_issue or "Upstream changed. Review the update again.")
 
     def preference_path(self):
         return self.data / ("config/kido-service.json" if self.system else "kido-service.json")
@@ -601,17 +648,30 @@ class App:
         if self.reason:
             return
         if self.recovery:
-            if self.system:
-                log("ACTION Select 9 to check repair options.")
-        elif self.can_move:
+            if self.running and not self.system and not self.stale_path:
+                log("NEXT Select 5 to stop the service before repair.")
+            elif not self.stale_path:
+                log("NEXT Select 9 to check repair options.")
+            return
+        if self.can_move:
             log("NEXT Select 8 then 3 to move the existing installation without reinstalling.")
-        elif not self.service and self.saved_boot is not None:
+        elif not self.service and self.service_available and self.saved_boot is not None:
             state = "enabled" if self.saved_boot else "disabled"
             log(f"FOUND Saved service settings. Select 7 then 5 to register here with start at boot {state}.")
-        elif not self.installed and self.data.is_dir():
-            log(f"FOUND Existing data at {self.data}. Select 1 to rebuild and reuse it.")
         elif not self.installed:
-            log("NEXT Select 1 to install.")
+            if self.running:
+                log("NEXT Select 5 to stop the previous program before installation.")
+            elif self.data.is_dir():
+                log(f"FOUND Existing data at {self.data}. Select 1 to install and reuse it.")
+            else:
+                log("NEXT Select 1 to install.")
+        if self.source_issue:
+            log("INFO " + self.source_issue)
+        if not self.service_available:
+            manager = "systemd" if self.system else "the systemd user manager"
+            log("INFO " + (self.service_issue or f"Cannot reach {manager}. Service setup is unavailable."))
+        if self.running and self.can_backup and self.data.is_dir() and not overlaps(self.data, SRC):
+            log("INFO To back up data, select 5 to stop, then 8 for data management.")
 
     def unit_text(self):
         args = self.cfg.get("service_args", self.cfg.get("arguments", []))
@@ -666,14 +726,18 @@ class App:
                 self.boot = "Login only" if linger == "no" else "Unknown"
 
     def show(self):
-        print(f"\n  {self.name}    Kido {VERSION}\n")
+        # Do not probe Git or the service manager on every readiness poll.
+        self.service_available = self.service or self.can_register()
+        if self.is_native and not (self.reason or self.recovery):
+            self.inspect_source()
+        print(f"\n  {self.name}\n")
         distro = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux") if Path("/etc/os-release").exists() else "Linux"
         rows = [
             ("System", f"{platform.node()}  |  {distro}  |  {platform.machine()}"),
             ("Installation", "Incomplete" if self.recovery else "Installed" if self.installed else "Not installed"),
             ("Version", self.version),
-            ("Application", "Unknown" if self.reason else "Running" if self.running else "Stopped"),
-            ("Service", "Registered" if self.service else "Not installed"),
+            ("Application", "Unknown" if self.reason else "Running" if self.running else "Stopped" if self.installed else "Unavailable"),
+            ("Service", "Registered" if self.service else "Not registered"),
             ("Start at boot", self.boot if self.service else "Unavailable"),
             ("Dependencies", "Missing " + ", ".join(self.missing) if self.missing else "Basic checks passed"),
             ("Source", SRC), ("Executable", self.binary), ("Data", self.data)]
@@ -710,10 +774,11 @@ class App:
         if self.prepared_dir:
             pending, ready, _ = describe(self.prepared_dir)
             if current and ready == current:
-                return label, built, pending, "The update is ready. Select 6 to restart." if self.running else "The update is ready. Select 3 then 6 to apply it."
+                return label, built, pending, ("The update is ready. Select 6 to restart." if self.running
+                                                else "The update is ready. Select 4 to start it.")
         if source != "Unknown" and (source != version or current != stamp or not stamp):
             why = "Source and installed program differ." if stamp or version not in (source, "Unknown") else "This older build has no source ID."
-            advice = why + " Select 3 then 6 to rebuild from this checkout."
+            advice = why + (" Select 3 then 4 to rebuild from local source." if "rebuild" in self.hooks else "")
         elif self.pid and Path(f"/proc/{self.pid}/exe").exists():
             try:
                 if not self.binary.samefile(f"/proc/{self.pid}/exe"):
@@ -811,6 +876,7 @@ class App:
                 return
             require(time.monotonic() < deadline, "Start could not be verified. Check Logs.")
             time.sleep(0.3)
+
     def add_service(self, boot=True):
         require(not self.service, "The service is already registered.")
         if "service-install" in self.hooks:
@@ -905,7 +971,11 @@ class App:
 
     def plan(self, action):
         if action in ("install", "install-start", "service-install", "service-restore", "repair", "rebuild-service", "rebuild"):
-            log(f"PLAN Check dependencies and prepare {self.name} from {SRC}.")
+            using_installed = self.installed and action in ("service-install", "service-restore") and not self.system
+            if using_installed:
+                log(f"PLAN Register the installed copy of {self.name}.")
+            else:
+                log(f"PLAN Check dependencies and install {self.name} from {SRC}.")
             log(f"USE Executable {self.binary}. Keep existing data at {self.data}.")
             if action == "rebuild":
                 log("PLAN Build the local source without pulling changes. " +
@@ -916,7 +986,7 @@ class App:
                 log(f"START Rebuilt service {self.unit}.")
             if self.missing:
                 log("CHECK Missing commands " + ", ".join(self.missing))
-            if self.is_native or self.missing:
+            if (self.is_native or self.missing) and not using_installed:
                 log("NOTICE Setup can install missing tools and packages. It may ask for sudo.")
         if action in ("stop", "restart", "uninstall", "purge", "service-remove", "service-install",
                       "rollback", "service-restore", "update-restart", "repair-service", "fresh-service") and self.running:
@@ -953,10 +1023,23 @@ class App:
             else:
                 log(f"KEEP Data {self.data}")
             log(f"KEEP Source {SRC}, shared packages and external storage.")
-        if action in ("update", "update-restart"):
-            log(f"PLAN Update the source at {SRC} and prepare the application. Dependencies may change.")
-            if action == "update":
-                log("KEEP Current process state. Use Start or Restart to apply the build.")
+        if action in ("source-update", "update", "update-restart"):
+            log(f"PLAN Update {SRC} from {self.upstream}, including any launcher changes.")
+            if action == "source-update":
+                log("KEEP Installed program, data and running state. Skip the build.")
+            else:
+                log(f"PLAN Build the update in {self.build_dir or self.binary.parent}. Setup can install dependencies.")
+                if action == "update":
+                    log("KEEP The current process will run until you restart it." if self.running
+                        else "KEEP The app will stay stopped. Select 4 to start the new version.")
+                else:
+                    log("RESTART Load the new version after the build succeeds.")
+        if action in ("start", "restart") and self.prepared_dir:
+            log(f"USE The next start will load the update at {self.prepared_dir}.")
+        if action == "rollback":
+            log("PLAN Switch to the previous program and restart. Keep the current data.")
+        if action in ("stop", "restart", "start"):
+            log(f"PLAN {action.capitalize()} {self.name}. Keep the current start-at-boot setting.")
         if action == "install-start":
             log("START The manual process will run after installation. Automatic startup stays off.")
         if action == "fresh-service":
@@ -978,22 +1061,30 @@ class App:
         if action == "start":
             require(self.installed, "Install the application first.")
             if not self.service:
-                log("PLAN Start manually. Start at boot stays off. Use 7 to install a service.")
+                log("PLAN Start manually. Start at boot stays off.")
         if action == "service-remove" and self.service and self.pid and not self.active:
             raise Problem("Stop the manual process first.")
         if action in ("rollback", "fresh-service", "repair-service", "update", "update-restart"):
             require(action in self.hooks, "This application does not support that operation.")
         if action == "service-install":
             require(not self.service, "The service is already installed.")
-        if action == "update-restart":
-            require(self.running, "Use Prepare update, then Start.")
+        if action in ("source-update", "update", "update-restart"):
+            require(self.upstream and action in self.hooks, self.source_issue or "Check the source checkout.")
+            require(action == "source-update" or self.installed, "Install the application first.")
+            require(action != "update-restart" or self.running, "The app stopped. Review the update options.")
         if action == "rebuild":
             require("rebuild" in self.hooks and not self.recovery, "Check diagnostics and repair first.")
         self.plan(action)
-        name = action.replace("-", " ").capitalize()
+        name = {"source-update": "Update source code only for", "update-restart": "Update and restart",
+                "service-remove": "Remove service registration for", "service-install": "Install service for",
+                "service-restore": "Restore service settings for", "install-start": "Install and start",
+                "rebuild-service": "Rebuild and start service for", "enable": "Enable start at boot for",
+                "disable": "Disable start at boot for"}.get(action, action.replace("-", " ").capitalize())
         confirm(f"{name} {self.name}?", yes, f"DELETE {self.name}" if action == "purge" else None)
         with lock(self.home):
             self.check_changes()
+            if action in ("source-update", "update", "update-restart"):
+                self.verify_source_choice()
             if action in ("install", "install-start", "repair", "rebuild-service"):
                 self.prepare()
                 require(App(self.cfg).installed, "The build did not produce an executable.")
@@ -1068,7 +1159,7 @@ class App:
                     after.save_preference(after.boot == "Enabled")
             else:
                 raise Problem("Unsupported command.")
-        log(f"CHECK {name} finished. Refresh status to see the current state.")
+        log(f"CHECK Finished the selected action for {self.name}.")
 
 
 def cargo_version():
@@ -1165,68 +1256,128 @@ def logs(app):
         log("CHECK No application log is available.")
 
 
-def pick(title, rows):
-    print(f"\n  {title}\n")
-    options = {}
-    for key, label, action in rows:
-        if action:
-            options[key.lower()] = action
+def menu_options(app):
+    # The same entries drive the screen and the input handler. Keep the numbers
+    # stable when an action is unavailable, including on the first run.
+    sections = {key: {} for key in "123789"}
+    def add(group, key, title, action, enabled=True):
+        if enabled:
+            sections[group][key] = (title, action)
+
+    safe = not app.reason and os.getuid() != 0
+    ready = safe and not app.recovery
+    installed = ready and app.installed
+    fresh = ready and not app.installed and not app.service and not app.running
+    service = ready and app.service
+    register = ready and not app.service and app.service_available
+    moving = app.can_move and safe
+    add("1", "1", "Install and start manually", "install-start", fresh)
+    add("1", "2", "Install as a service and start at boot", "service-install", fresh and register)
+    add("1", "3", "Install without starting", "install", fresh)
+    add("1", "4", "Move existing installation", "move-data", moving)
+
+    removable = ready and bool(app.targets or (app.service and app.is_native))
+    if removable:
+        add("2", "1", "Uninstall and keep user data", "uninstall")
+        try:
+            app.check_data()
+        except (OSError, Problem):
+            pass  # Custom or unverified storage must stay in place.
+        else:
+            add("2", "2", "Uninstall and delete user data", "purge")
+
+    tracked = ready and bool(app.upstream)
+    add("3", "1", "Update source code only", "source-update", tracked and "source-update" in app.hooks)
+    add("3", "2", "Update application" + (" without restarting" if app.running else " and keep it stopped"),
+        "update", tracked and installed and "update" in app.hooks)
+    add("3", "3", "Update application and restart", "update-restart",
+        tracked and installed and app.running and "update-restart" in app.hooks)
+    add("3", "4", "Rebuild from local source" + (" and restart" if app.running else ""),
+        "rebuild", installed and "rebuild" in app.hooks)
+    add("3", "5", "Roll back application and restart", "rollback",
+        installed and app.running and "rollback" in app.hooks)
+
+    add("7", "1", "Install service and start at boot", "service-install", register and installed)
+    add("7", "2", ("Stop and remove service" if app.active else "Remove service") + ". Keep the application",
+        "service-remove", service and not (app.pid and not app.active))
+    add("7", "3", "Enable start at boot", "enable", service and app.boot in ("Disabled", "Login only"))
+    add("7", "4", "Disable automatic startup", "disable", service and app.boot in ("Enabled", "Login only"))
+    add("7", "5", "Restore saved service settings and start", "service-restore",
+        register and app.saved_boot is not None)
+    add("7", "h", "Manage Host helper" if os.getuid() == 0 else "Check Host helper status",
+        "host", "host" in app.hooks)
+
+    if safe and not app.running and hasattr(tarfile, "data_filter"):
+        root = app.data.resolve()
+        try:
+            check_location(root, "data")
+        except (OSError, Problem):
+            pass
+        else:
+            if not overlaps(root, SRC):
+                add("8", "1", "Create a backup", "backup", app.can_backup and root.is_dir())
+                add("8", "2", "Restore a backup", "restore",
+                    not app.service and not os.path.lexists(app.data) and root == app.data)
+    add("8", "3", "Move existing installation", "move-data", moving)
+    add("9", "1", "Check dependencies and installation", "doctor")
+    if safe and app.recovery:
+        add("9", "2", "Rebuild and start the service", "rebuild-service",
+            not app.system and app.service and not app.running)
+        add("9", "3", "Repair service with existing data", "repair-service", "repair-service" in app.hooks)
+        add("9", "4", "Remove the broken service registration", "service-remove",
+            app.service and not app.stale_path and not (app.pid and not app.active))
+        add("9", "5", "Install a fresh service in an empty workspace", "fresh-service",
+            "fresh-service" in app.hooks)
+    elif installed and not app.running and not app.can_move:
+        if "rebuild" in app.hooks:
+            add("9", "2", "Rebuild the installed program from local source", "rebuild")
+        elif not app.is_native:
+            add("9", "2", "Repair the installation", "repair", app.cfg.get("build") or app.missing)
+
+    items = {}
+    titles = {"1": "Install" if fresh else "Move installation", "2": "Uninstall", "3": "Update",
+              "7": "Service management", "8": "Data management", "9": "Diagnostics and repair"}
+    if set(sections["7"]) == {"h"}:
+        titles["7"] = "Host helper"
+    for key in "123456789":
+        if sections.get(key):
+            items[key] = (titles[key], sections[key])
+        elif key == "4" and installed and not app.running:
+            items[key] = ("Start", "start")
+        elif key == "5" and safe and app.running:
+            items[key] = ("Stop", "stop")
+        elif key == "6" and installed and app.running:
+            items[key] = ("Restart", "restart")
+    if (app.service and shutil.which("journalctl")) or (not app.service and app.logfile and app.logfile.is_file()):
+        items["l"] = ("View logs", "logs")
+    items["r"] = ("Refresh status", "refresh")
+    return items
+
+
+def select_action(items):
+    for key, (label, _) in items.items():
+        if key.isdigit():
             print(f"  [{key}] {label}")
-    print("\n  [B] Back   [Q] Quit")
-    key = choice()
-    require(key in options, "Choose an option shown above.")
-    return options[key]
-
-
-def menu_action(app, key):
-    if key == "1":
-        if app.recovery:
-            return "diagnostics"
-        return pick("Install " + app.name, [
-            ("1", "Install and start manually", "install-start" if not (app.running or app.service) else None),
-            ("2", "Install as a service and start at boot", "service-install" if not app.service else None),
-            ("3", "Build and install without starting", "install"),
-            ("4", "Move existing installation", "move-data" if app.can_move else None)])
-    if key == "2":
-        return pick("Uninstall " + app.name, [
-            ("1", "Uninstall and keep user data", "uninstall"),
-            ("2", "Uninstall and delete user data", "purge" if app.purge_marker else None)])
-    if key == "3":
-        return pick("Updates", [
-            ("1", "Prepare application update", "update" if "update" in app.hooks else None),
-            ("2", "Update application and restart", "update-restart" if "update-restart" in app.hooks else None),
-            ("3", "Check for a Kido update", "launcher-check"),
-            ("4", "Verify and update Kido only", "launcher-update"),
-            ("5", "Roll back application", "rollback" if "rollback" in app.hooks else None),
-            ("6", "Rebuild from this checkout" + (" and restart" if app.running else ""),
-             "rebuild" if "rebuild" in app.hooks and not app.recovery else None)])
-    if key == "7":
-        return pick("Service management", [
-            ("1", "Install service and start at boot", "service-install" if not app.service else None),
-            ("2", "Remove registration and keep application", "service-remove" if app.service else None),
-            ("3", "Enable start at boot", "enable" if app.service and app.boot != "Enabled" else None),
-            ("4", "Disable start at boot", "disable" if app.service and app.boot == "Enabled" else None),
-            ("5", "Restore saved service settings and start", "service-restore" if not app.service and app.saved_boot is not None else None),
-            ("H", "Manage separate Host helper", "host" if "host" in app.hooks else None)])
-    if key == "8":
-        return pick("Data management", [
-            ("1", "Create a backup", "backup" if app.can_backup else None),
-            ("2", "Restore into an unused location", "restore" if not app.can_move else None),
-            ("3", "Move existing installation", "move-data" if app.can_move else None)])
-    return {"4": "start", "5": "stop", "6": "restart", "9": "diagnostics",
-            "l": "logs", "h": "host", "r": "refresh"}.get(key)
-
-
-def diagnostics(app):
-    log("CHECK " + (app.reason or app.recovery or "No installation conflict detected."))
-    return pick("Diagnostics and repair", [
-        ("1", "Check dependencies and installation", "doctor"),
-        ("2", "Rebuild missing program and start service" if app.recovery else "Repair or rebuild the installation",
-         ("rebuild-service" if app.service and not app.running else "repair") if app.recovery and not app.system
-         else "repair" if not app.recovery else None),
-        ("3", "Repair service with existing data", "repair-service" if app.recovery and "repair-service" in app.hooks else None),
-        ("4", "Clean up old registration only", "service-remove" if app.recovery and app.service else None),
-        ("5", "Fresh service in an empty workspace", "fresh-service" if app.recovery and "fresh-service" in app.hooks else None)])
+    footer = [f"[{key.upper()}] {label}" for key, (label, _) in items.items() if key.isalpha()]
+    print("\n  " + "   ".join(footer + ["[Q] Quit"]))
+    key = ask("Select an option. Press Enter to quit without changes.").lower()
+    if key in ("q", ""):
+        raise Quit
+    if key not in items:
+        log("Choose an option shown for the current installation.")
+        return "refresh"
+    title, action = items[key]
+    if isinstance(action, dict):
+        print(f"\n  {title}\n")
+        for number, (label, _) in action.items():
+            print(f"  [{number.upper()}] {label}")
+        print("\n  [B] Back   [Q] Quit")
+        while True:
+            selected = choice("Choose an option. Press Enter to go back.")
+            if selected in action:
+                return action[selected][1]
+            log("Choose an option shown above.")
+    return action
 
 
 def dispatch(app, action, yes=False, archive=None):
@@ -1248,8 +1399,11 @@ def dispatch(app, action, yes=False, archive=None):
             # The app displays its paths and asks once, immediately before the move.
             app.hook(action)
     elif action in ("backup", "restore"):
-        path = archive or ask("Enter the archive path or press Enter to go back.")
-        if not path:
+        path = archive or ask(("Enter a new backup file path" if action == "backup" else "Enter the backup file to restore")
+                              + ". Press Enter to go back or Q to quit.")
+        if not archive and path.lower() == "q":
+            raise Quit
+        if not path or (not archive and path.lower() == "b"):
             raise Back
         transfer(app, action, path, yes)
     elif action in ("launcher-update", "launcher-check"):
@@ -1264,29 +1418,15 @@ def manager(settings):
         try:
             app = App(settings)
             app.show()
-            def item(num, label, why=""):
-                print(f"  [{num}] {label}" + (f"  ({why})" if why else ""))
             print()
-            item(1, "Install", "repair needed" if app.recovery else "")
-            item(2, "Uninstall", "" if app.targets or app.service else "nothing installed")
-            item(3, "Update")
-            item(4, "Start", "already running" if app.running else "" if app.installed else "install first")
-            item(5, "Stop", "" if app.running else "stopped")
-            item(6, "Restart", "" if app.running else "stopped")
-            item(7, "Service management")
-            item(8, "Backup, restore and move" if app.can_move else "Backup and restore",
-                 "stop first" if app.running and not app.can_move else "")
-            item(9, "Diagnostics and repair")
-            print("\n  [L] View logs   [R] Refresh status   [Q] Quit\n")
-            key = ask("Select an option. Press Enter to quit without changes.").lower()
-            if key in ("q", ""):
-                return
-            action = menu_action(app, key)
-            if action == "diagnostics":
-                action = diagnostics(app)
+            action = select_action(menu_options(app))
+            launcher = fingerprint(SCRIPT)
             dispatch(app, action)
-            if action == "launcher-update":
-                return
+            if action in ("source-update", "update", "update-restart") and fingerprint(SCRIPT) != launcher:
+                log(f"READ Reload the updated menu from {SCRIPT}.")
+                os.execv(SCRIPT, [str(SCRIPT), "menu"])
+        except Quit:
+            return
         except Back:
             log("CANCEL No action taken.")
         except ERRORS as exc:
@@ -1298,16 +1438,14 @@ def manager(settings):
 
 def setup_menu():
     print(f"\n  Kido {VERSION}    Linux application launcher\n")
-    print("  [1] Create an app launcher\n  [2] Check for Kido updates\n  [Q] Quit\n")
+    print("  [1] Create an app launcher\n  [Q] Quit\n")
     key = choice()
     if key == "1":
         name = ask("Enter the application name.")
         entry = ask("Enter the executable path relative to the new launcher.")
         generate(name, None, entry)
-    elif key == "2":
-        sync_engine({}, check=True)
     else:
-        raise Problem("Unknown option. Choose 1, 2 or Q.")
+        raise Problem("Choose 1 or Q.")
 
 
 def main():
