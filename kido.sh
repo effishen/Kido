@@ -12,7 +12,7 @@ exec python3 -I -B /dev/fd/3 "$0" "$@" 4<<'KIDO_APP' 3<<'KIDO_ENGINE'
 {}
 KIDO_APP
 # Kido engine API 1
-VERSION = "0.1.0-dev.6"
+VERSION = "0.1.0-dev.7"
 
 import argparse
 import contextlib
@@ -454,13 +454,28 @@ def capture(cmd, timeout=6):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def last_fetch(git, branch):
-    """Read the last fetch of this upstream. Never contact a remote from the menu."""
+def fetch_marker(record=None):
+    """Identify a Git fetch in this menu process without saving launcher state."""
+    try:
+        if record is None:
+            path = capture(["git", "--no-optional-locks", "-C", str(SRC),
+                            "rev-parse", "--git-path", "FETCH_HEAD"])
+            if not path:
+                return ""
+            record = SRC / path
+        stamp = fingerprint(record)
+        return f"{os.getpid()}:{stamp}" if stamp else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def last_fetch(git, branch, marker):
+    """Only display the fetch made by a successful update in this session."""
     try:
         head, upstream, path = capture([*git, "rev-parse", "HEAD", "@{u}",
                                         "--git-path", "FETCH_HEAD"]).splitlines()
         record = SRC / path
-        if record.is_symlink() or not record.is_file():
+        if record.is_symlink() or not record.is_file() or fetch_marker(record) != marker:
             return None
         with record.open("rb") as stream:
             entry = stream.readline(8192).decode().rstrip("\n")
@@ -622,7 +637,7 @@ class App:
         except (OSError, subprocess.TimeoutExpired):
             return False
 
-    def inspect_source(self, include_check=False):
+    def inspect_source(self, marker=""):
         # Use only local Git metadata. Do not fetch or refresh the index on startup.
         if not (SRC / ".git").exists() or not shutil.which("git"):
             self.source_issue = "Source updates need Git and a clone with a tracking branch."
@@ -643,8 +658,8 @@ class App:
                     self.source_issue = f"Check local changes at {SRC} before updating the source."
                 else:
                     self.upstream = upstream
-                    if include_check:
-                        result = last_fetch(git, branch)
+                    if marker:
+                        result = last_fetch(git, branch, marker)
                         if result:
                             matches, when = result
                             note = self.build_state if matches else "Newer source found"
@@ -771,7 +786,7 @@ class App:
             if linger != "yes":
                 self.boot = "Login only" if linger == "no" else "Unknown"
 
-    def show(self, menu=False):
+    def show(self, marker=""):
         # Do not probe Git or the service manager on every readiness poll.
         self.service_available = self.service or self.can_register()
         print(f"\n  {self.name}\n")
@@ -791,9 +806,7 @@ class App:
             if pending:
                 rows.insert(4, ("Prepared version", pending))
         if self.is_native and not (self.reason or self.recovery):
-            self.inspect_source(include_check=True)
-            if self.update_note and not menu:
-                rows.insert(3, ("Update", self.update_note))
+            self.inspect_source(marker)
         if self.url and self.running and not self.reason:
             rows.append(("Access", self.url))
         for label, value in rows:
@@ -1482,22 +1495,35 @@ def dispatch(app, action, yes=False, archive=None):
 
 
 def manager(settings):
+    # A launcher update can replace this process with exec. Consume the marker
+    # once so it stays in this menu and never passes to apps or other scripts.
+    marker = os.environ.pop("_KIDO_MENU_FETCH", "")
     while True:
+        updating = False
         try:
             app = App(settings)
-            app.show(menu=True)
+            app.show(marker)
             print()
             action = select_action(menu_options(app))
-            launcher = fingerprint(SCRIPT)
+            updating = action in ("source-update", "update", "update-restart")
+            if updating:
+                launcher = fingerprint(SCRIPT)
+                before = fetch_marker()
             dispatch(app, action)
-            if action in ("source-update", "update", "update-restart") and fingerprint(SCRIPT) != launcher:
-                log(f"READ Reload the updated menu from {SCRIPT}.")
-                os.execv(SCRIPT, [str(SCRIPT), "menu"])
+            if updating:
+                marker = fetch_marker()
+                if marker == before:
+                    marker = ""
+                if fingerprint(SCRIPT) != launcher:
+                    log(f"READ Reload the updated menu from {SCRIPT}.")
+                    os.execve(SCRIPT, [str(SCRIPT), "menu"], dict(os.environ, _KIDO_MENU_FETCH=marker))
         except Quit:
             return
         except Back:
             log("CANCEL No action taken.")
         except ERRORS as exc:
+            if updating:
+                marker = ""
             log(f"ERROR {exc}")
             if ask("Press Enter to return to the menu or Q to quit.").lower() != "q":
                 continue
