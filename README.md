@@ -32,6 +32,8 @@ The menu compares **Source version** with **Installed version**. The short ID be
 
 In KamiruCho and KodoKuru, the menu shows only available actions. The numbers stay the same. Choose **3** for updates.
 
+After a successful check, **3** shows the time and result of the last Git fetch for this branch. Opening the menu stays offline. Choose **3** then **1** to check again and pull source changes. A rebuild or restart can still be necessary after a pull.
+
 | Key | Action |
 | --- | --- |
 | 1 | Update source code, including the launcher. Skip the build and leave the app alone. |
