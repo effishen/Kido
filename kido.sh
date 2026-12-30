@@ -12,12 +12,13 @@ exec python3 -I -B /dev/fd/3 "$0" "$@" 4<<'KIDO_APP' 3<<'KIDO_ENGINE'
 {}
 KIDO_APP
 # Kido engine API 1
-VERSION = "0.1.0-dev.7"
+VERSION = "0.1.0-dev.8"
 
 import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import platform
@@ -27,6 +28,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -34,6 +36,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
+import zlib
 from pathlib import Path
 
 if sys.version_info < (3, 10) or not sys.platform.startswith("linux"):
@@ -138,7 +142,8 @@ def config(raw):
     if not data:
         return data
     known = {"name", "id", "version", "entry", "arguments", "build", "packages",
-             "check", "url", "data", "install", "timeout", "update_key", "native", "service_args"}
+             "check", "url", "data", "install", "timeout", "update_key", "native", "service_args",
+             "zip_update"}
     require(not data.keys() - known, f"Unknown settings {sorted(data.keys()-known)}")
     for key in ("name", "id", "version", "entry"):
         require(isinstance(data.get(key), str) and data[key].strip() and data[key].isprintable(),
@@ -161,6 +166,19 @@ def config(raw):
     for k in ("data", "install"):
         if k in data:
             require(Path(data[k]).expanduser().is_absolute(), f"Use an absolute path for {k}.")
+    if "zip_update" in data:
+        spec = data["zip_update"]
+        require(isinstance(spec, dict) and {"inbox", "prefix"} <= spec.keys()
+                and not spec.keys() - {"inbox", "prefix", "public_key"}, "Check the zip_update settings.")
+        require(not data.get("native") and data["entry"] != "kido.json"
+                and not set("\\:") & set(data["entry"]), "Choose a regular executable for local ZIP updates.")
+        require(isinstance(spec["inbox"], str) and spec["inbox"].isprintable()
+                and Path(spec["inbox"]).expanduser().is_absolute(), "Set an absolute ZIP inbox path.")
+        require(isinstance(spec["prefix"], str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", spec["prefix"]),
+                "Use a short ZIP prefix with letters, numbers, dots, dashes or underscores.")
+        if "public_key" in spec:
+            require(isinstance(spec["public_key"], str) and spec["public_key"].strip(), "Set the ZIP public key.")
+        version_key(data["version"])
     timeout = data.get("timeout", 15)
     require(type(timeout) is int and 1 <= timeout <= 300, "Use a timeout between 1 and 300 seconds.")
     return data
@@ -218,6 +236,157 @@ def write_file(path, content, mode=0o600, replace=False):
         Path(tmp).unlink(missing_ok=True)
 
 
+# KIDO LOCAL ZIP 1
+# Kept independent of App so a native adapter can supply its own package checks.
+ZIP_LIMIT = 64 * 1024 * 1024
+
+
+def read_local_file(path, limit=ZIP_LIMIT):
+    log(f"READ {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as src:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= limit,
+                f"Expected a regular file up to {limit} bytes at {path}.")
+        content = src.read(limit + 1)
+        require(len(content) == meta.st_size, f"Size changed while reading {path}. Retry when the copy finishes.")
+        return content
+
+
+def zip_entries(archive):
+    items = archive.infolist()
+    require(0 < len(items) <= 512 and sum(i.file_size for i in items) <= ZIP_LIMIT,
+            "Archive exceeds the local update limits.")
+    names = set()
+    for item in items:
+        name = item.filename
+        require(name == item.orig_filename and name not in names and "\\" not in name and ":" not in name
+                and name.isprintable() and all(x not in ("", ".", "..") for x in name.split("/")),
+                "Duplicate or invalid ZIP path.")
+        require(stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                and not (item.flag_bits & 1) and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                "Unsupported ZIP entry. Use regular files without directory entries.")
+        names.add(name)
+    return names
+
+
+def zip_contents(data, expected):
+    # The installed app declares the entire inventory. Never extract archive paths.
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        require(zip_entries(archive) == set(expected), "The ZIP contents do not match this application.")
+        return {name: archive.read(name) for name in expected}
+
+
+def select_local_zip(inbox, prefix, installed, validate, local=None):
+    """Return (path, version, checked payload), or None if there is no newer release.
+
+    validate(path, version, bytes) must inspect data only. An optional local
+    candidate is a tuple of (directory, version, reader) for manual upgrades.
+    """
+    current = version_key(installed)
+    pattern = re.compile(re.escape(prefix) + r"-([0-9]+\.[0-9]+\.[0-9]+)(?: \([0-9]+\))?\.zip",
+                         re.ASCII | re.IGNORECASE)
+    log(f"SCAN {inbox} for {prefix}-X.Y.Z.zip")
+    require(inbox.is_absolute() and inbox.resolve() == inbox and not inbox.is_symlink(),
+            f"Use an absolute ZIP inbox without symbolic links at {inbox}.")
+    candidates = {}
+    failed = False
+    if not inbox.exists():
+        log(f"SKIP Missing ZIP inbox at {inbox}.")
+    else:
+        require(inbox.is_dir() and inbox.stat().st_uid == os.getuid(), f"Check the ZIP inbox owner at {inbox}.")
+        for path in sorted(inbox.iterdir()):
+            match = pattern.fullmatch(path.name)
+            if not match:
+                continue
+            version = match[1]
+            try:
+                rank = version_key(version)
+            except (Problem, ValueError) as exc:
+                log(f"SKIP {path}   {exc}")
+                failed = True
+                continue
+            if rank <= current:
+                log(f"SKIP {path}   Already installed or older.")
+                continue
+            candidates.setdefault(rank, []).append((path, version, None))
+    if local and version_key(local[1]) > current:
+        candidates.setdefault(version_key(local[1]), []).append(local)
+    for rank in sorted(candidates, reverse=True):
+        winner = None
+        for path, version, reader in candidates[rank]:
+            try:
+                payload = reader() if reader else validate(path, version, read_local_file(path))
+            except (Problem, OSError, ValueError, RuntimeError, EOFError, OverflowError, zipfile.BadZipFile,
+                    zlib.error, struct.error, subprocess.SubprocessError) as exc:
+                failed = True
+                log(f"SKIP Unusable package {path}. {exc}")
+                continue
+            if winner is None:
+                winner = (path, version, payload)
+            else:
+                require(winner[2] == payload,
+                        f"Different copies of {version} at {winner[0]} and {path}. Keep the trusted one and retry.")
+                log(f"SKIP Duplicate release {path}.")
+        if winner:
+            return winner
+    require(not failed, "No usable update found. Check the skipped files. The installation is unchanged.")
+    return None
+
+
+def apply_local_files(files, running, stop, start, verify, stop_failed):
+    """Use explicitly approved targets and the app's existing process controls."""
+    saved = {}
+    for target, _, _ in files:
+        require(not target.is_symlink(), f"Refusing to replace link {target}.")
+        if target.exists():
+            meta = target.stat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1,
+                    f"Check the file type, owner and links at {target}.")
+            log(f"READ {target} for recovery in memory.")
+            saved[target] = (target.read_bytes(), stat.S_IMODE(meta.st_mode) & 0o777)
+    if running:
+        stop()
+    changed = []
+    starting = False
+    try:
+        for target, content, mode in files:
+            if saved.get(target) == (content, mode):
+                continue
+            write_file(target, content, mode, target in saved)
+            changed.append(target)
+        for target, content, _ in files:
+            require(target.read_bytes() == content, f"Read-back verification failed at {target}.")
+        verify()
+        if running:
+            starting = True
+            start()
+    except (Exception, KeyboardInterrupt) as exc:
+        log(f"RECOVER Prior program files after {exc or 'interruption'}.")
+        cleanup_error = None
+        if starting:
+            try:
+                stop_failed()
+            except (Exception, KeyboardInterrupt) as failure:
+                cleanup_error = failure
+                log("WARNING Could not confirm shutdown. Restore files without starting another process.")
+        for target in reversed(changed):
+            if target in saved:
+                data, mode = saved[target]
+                write_file(target, data, mode, True)
+            else:
+                log(f"REMOVE {target}")
+                target.unlink(missing_ok=True)
+        if cleanup_error is not None:
+            raise Problem("Previous files restored. Check process status before restarting.") from cleanup_error
+        if running:
+            start()
+        log("RECOVERED Previous program files and running state.")
+        raise
+
+# END LOCAL ZIP 1
+
+
 def generate(name, app_id, entry, output=None, version="local", yes=False):
     app_id = app_id or re.sub("[^a-z0-9_-]", "", name.lower())
     block = json.dumps({"name": name, "id": app_id, "version": version, "entry": entry,
@@ -260,7 +429,7 @@ def latest():
     return tag[1:]
 
 
-def verify_signature(payload, signature, public_key):
+def verify_signature(payload, signature, public_key, label="Kido release"):
     import base64
     require(shutil.which("openssl"), "Install OpenSSL with ML-DSA-65 support.")
     key = base64.b64decode(public_key, validate=True)
@@ -275,12 +444,12 @@ def verify_signature(payload, signature, public_key):
             ["openssl", "pkey", "-pubin", "-inform", "DER", "-in", f"/proc/self/fd/{pub}",
              "-text_pub", "-noout"], pass_fds=(pub,), timeout=10)
         require(b"ML-DSA-65" in key_info.upper(), "Expected an ML-DSA-65 public key.")
-        log("VERIFY Kido release with the pinned ML-DSA-65 public key.")
+        log(f"VERIFY {label} with the pinned ML-DSA-65 public key.")
         checked = subprocess.run(
             ["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
              "-inkey", f"/proc/self/fd/{pub}", "-rawin", "-in", f"/proc/self/fd/{msg}",
              "-sigfile", f"/proc/self/fd/{sig}"], pass_fds=(pub, sig, msg), timeout=15, check=False)
-        require(checked.returncode == 0, "Kido signature verification failed.")
+        require(checked.returncode == 0, f"{label} signature verification failed.")
 
 
 def upstream_main():
@@ -1421,7 +1590,9 @@ def menu_options(app):
     if set(sections["7"]) == {"h"}:
         titles["7"] = "Host helper"
     for key in "123456789":
-        if sections.get(key):
+        if key == "3" and installed and app.cfg.get("zip_update"):
+            items[key] = ("Update", "zip-update")
+        elif sections.get(key):
             items[key] = (titles[key], sections[key])
         elif key == "4" and installed and not app.running:
             items[key] = ("Start", "start")
@@ -1461,9 +1632,73 @@ def select_action(items):
     return action
 
 
+def update_local_app(app, yes=False):
+    spec = app.cfg.get("zip_update")
+    require(spec and not app.is_native, "Configure local ZIP updates for this launcher first.")
+    require(not app.reason and not app.recovery, app.reason or app.recovery)
+    require(app.installed and app.binary != SCRIPT and app.binary.resolve() == app.binary,
+            "Install a regular executable before using local ZIP updates.")
+    require(not (app.service and app.pid and not app.active),
+            "Stop the manual instance before updating a registered service.")
+    current = SCRIPT.read_bytes()
+    head, block, body, engine = split_script(current)
+    require(engine == VERSION and config(block) == app.cfg, "Launcher changed. Open the menu again.")
+    inbox = Path(spec["inbox"]).expanduser()
+    entry = app.cfg["entry"]
+
+    def validate(path, version, data):
+        if "public_key" in spec:
+            signature = read_local_file(Path(str(path) + ".sig"), 16384)
+            verify_signature(data, signature, spec["public_key"], "application ZIP")
+        files = zip_contents(data, ("kido.json", entry))
+        require(len(files["kido.json"]) <= 4096 and files[entry], "Check the manifest and executable.")
+        require(json.loads(files["kido.json"]) == {"id": app.slug, "version": version},
+                "The manifest must match the app ID and release version.")
+        return files[entry]
+
+    def select_release():
+        return select_local_zip(inbox, spec["prefix"], app.version, validate)
+
+    selected = select_release()
+    if not selected:
+        log(f"NO UPDATE Installed {app.version}. No newer ZIP found.")
+        return
+    path, version, program = selected
+    updated = dict(app.cfg, version=version)
+    launcher = head + json.dumps(updated, indent=2).encode() + body
+
+    def verify():
+        require(check_binary(app.binary) and config(split_script(SCRIPT.read_bytes())[1]) == updated,
+                "Could not verify the new executable and launcher version.")
+
+    def stop_failed():
+        now = App(updated)
+        if now.service:
+            now.service_command("stop", now.unit)
+        elif now.running:
+            now.stop()
+
+    log(f"PLAN Update {app.name} {app.version} -> {version} from {path}.")
+    log(f"PLAN Replace {app.binary} and record the version in {SCRIPT}.")
+    log("PLAN Stop and restart the application." if app.running else "PLAN Leave the application stopped.")
+    confirm("Trust this local package and apply the update?", yes)
+    with lock(app.home):
+        require(select_release() == selected, "The update source changed. Review the update again.")
+        app.check_changes()
+        require(SCRIPT.read_bytes() == current, "Launcher changed. Open the menu again.")
+        files = [(target, data, target.stat().st_mode & 0o777)
+                 for target, data in ((app.binary, program), (SCRIPT, launcher))]
+        apply_local_files(files, app.running, app.stop, lambda: App(app.cfg).start(), verify, stop_failed)
+    log(f"VERIFIED Installed {app.name} {version}.")
+    return updated
+
+
+
 def dispatch(app, action, yes=False, archive=None):
     if action in ("refresh", "status"):
         return
+    if action == "zip-update":
+        return update_local_app(app, yes)
     if action == "logs":
         logs(app)
     elif action == "doctor":
@@ -1509,7 +1744,9 @@ def manager(settings):
             if updating:
                 launcher = fingerprint(SCRIPT)
                 before = fetch_marker()
-            dispatch(app, action)
+            result = dispatch(app, action)
+            if action == "zip-update" and result:
+                settings = result
             if updating:
                 marker = fetch_marker()
                 if marker == before:
@@ -1570,6 +1807,8 @@ def main():
         init.add_argument("--yes", action="store_true")
     else:
         sub.add_parser("menu")
+        if cfg.get("zip_update"):
+            sub.add_parser("zip-update").add_argument("--yes", action="store_true")
         sub.add_parser("kido-status", aliases=["status"])
         for action in ("install", "install-start", "uninstall", "purge", "service-install", "service-remove",
                        "enable", "disable", "start", "stop", "restart", "doctor", "logs", "backup", "restore"):

@@ -81,6 +81,36 @@ The generator refuses to overwrite an existing file. Edit the JSON block above t
 
 A generated launcher uses the checkout in place unless you specify a separate executable. Kido will not delete an original program in the checkout. In-place apps can remove their service from menu 7. The application owns its data layout. Only adapters that can check the data folder and identify its owner offer data deletion. A generic manual run discards console output. Use a service to keep output in the system journal.
 
+## Update from a local ZIP
+
+For an app distributed as a single executable, you can enable offline updates in its generated launcher. Set the starting version and add `zip_update` in the app's JSON. For example, these are the complete settings for Notebook.
+
+```json
+{
+  "name": "Notebook",
+  "id": "notebook",
+  "entry": "bin/notebook",
+  "version": "1.2.0",
+  "zip_update": {
+    "inbox": "~/NotebookTemp",
+    "prefix": "Notebook"
+  }
+}
+```
+
+Create the inbox under your account. Use a folder you control. Keep the ZIP closed. To publish `Notebook-1.2.1.zip`, include exactly two regular files without a wrapper folder or directory entries.
+
+- `kido.json` contains `{"id":"notebook","version":"1.2.1"}`.
+- `bin/notebook` is the new executable at the configured entry path.
+
+Use stored or deflated files. The ZIP and its expanded contents must each fit in 64 MiB. Use a trusted source. The manifest and ZIP checks cannot prove who published the software. For signed updates, set `zip_update.public_key` to the publisher's base64 DER ML-DSA-65 public key and put the detached signature beside the ZIP as `Notebook-1.2.1.zip.sig`. This key applies only to app ZIPs. The separate `update_key` controls launcher updates.
+
+Choose **3 Update** or run `./notebook.sh zip-update`. Kido compares the three numbers in each matching filename. It skips invalid packages with a warning and offers the highest valid newer version. Conflicting executables for that version stop the update. Check the path and version before you confirm.
+
+Kido replaces the installed executable and records the new version in the launcher. It leaves the inbox and app data in place. A running app restarts. A stopped app stays stopped. If verification or restart fails, Kido tries to restore the previous files and running state. Keep a separate backup for power loss or data migrations.
+
+Omit `zip_update` to keep the existing menu. Apps with native launchers can reuse `select_local_zip` and `apply_local_files` with their own package checks, explicit destinations and process controls.
+
 ## Restore on another machine
 
 1. Stop the app. Use **8** to create a private archive outside the data folder, or copy the complete data folder. Keep any external storage separate. Protect the archive like the original data. It is not encrypted.
